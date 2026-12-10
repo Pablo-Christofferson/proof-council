@@ -1,0 +1,11 @@
+workflow: proofstack.agents.openmathos_research.OpenMathOSResearch
+description: General mathematical research using Open Math OS Platform chats and hosted computation.
+
+budget:
+  max_wallclock_s: 18000
+
+inputs:
+  problem: ''
+  max_rounds: 3
+  enable_council: false
+  enable_literature_search: true

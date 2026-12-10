@@ -42,6 +42,50 @@ API execution remains the default. The single-author research/cleanup workflow
 also has an opt-in [subscription-only mode](docs/subscription_mode.md), using
 Codex and Claude Code logins with paid API fallback disabled.
 
+### Open Math OS
+
+Use the `openmathos_research` preset with a Platform API key in
+`OPENMATHOS_PLATFORM_KEY` or `~/.config/openmathos/platform.key` (mode 0600
+on Linux). Set `OPENMATHOS_TEAM` and `OPENMATHOS_PROJECT` to the target
+project. Run and resume with the same output location and run ID.
+
+```bash
+uv run python scripts/run_workflow.py --workflow openmathos_research \
+  --problem problem.tex --run-id math-research
+```
+
+The researcher, critics, and compute worker run as Platform chats. The
+coordinator keeps submission receipts, selected turn history, token usage,
+and the current draft in the run directory. If the CLI exits while a Platform
+turn is pending, repeat the command to reconnect. For concurrent coordinators
+targeting one project, use one outputs root or set
+`OPENMATHOS_COMPUTE_REGISTRY` to the same SQLite file on the coordinator host.
+It admits two dedicated compute jobs per project. The coordinator starts
+standard Platform chats and directs each role to use Proof Council's
+delegation paths for compute and council requests.
+
+The Platform chat API currently supplies its own tools. The preset instructs
+the author, critics, and council to delegate computation, checks their
+recorded tool use, and asks compute workers to time-limit commands. OS-level
+per-worker limits depend on the hosted environment.
+
+Built-in web search is enabled by default. Set
+`--input enable_literature_search=@false` to run without a search stage.
+
+In the run directory, `platform/tool-report.json` lists observed hosted tool
+calls and results, with the turn, session, and tool call ID. It also tracks
+Proof Council search, compute, and council requests through dispatch and
+completion, including disabled council requests. The report updates while
+the coordinator polls and reuses the same entries after a resume. Completed
+turns link to their raw Platform history. An Ultramath flag reflects tool or
+runtime signals visible in that history. Platform chat tokens are recorded
+when reported. Dollar cost is unknown when the Platform history omits it.
+
+The coordinator can wait up to five hours within the preset's run-time
+budget. A 15-minute polling window refreshes the connection to the same
+Platform turn without sending another message. Reconnects appear in
+`events.jsonl`.
+
 ## Use The App
 
 The app is the main way to use ProofCouncil.

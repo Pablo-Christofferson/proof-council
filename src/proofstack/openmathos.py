@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import http.client
 import json
+import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import time
@@ -29,9 +33,61 @@ class PlatformWaiting(PlatformPending):
 
 
 class PlatformHTTPError(PlatformError):
-    def __init__(self, operation: str, status: int):
+    def __init__(self, operation: str, status: int, *, service_code: str | None = None,
+                 retry_after_s: float | None = None):
+        self.operation = operation
         self.status = status
-        super().__init__(f"Open Math OS {operation} returned HTTP {status}.")
+        self.service_code = service_code
+        self.retry_after_s = retry_after_s
+        details = []
+        if service_code:
+            details.append(f"code={service_code}")
+        if retry_after_s is not None:
+            details.append(f"retry_after_s={retry_after_s:g}")
+        suffix = f" ({', '.join(details)})" if details else ""
+        super().__init__(f"Open Math OS {operation} returned HTTP {status}.{suffix}")
+
+
+def _safe_service_code(value) -> str | None:
+    if isinstance(value, (str, int)):
+        text = str(value)
+        if re.fullmatch(r"[A-Za-z0-9_.:-]{1,64}", text):
+            return text
+    return None
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        delay = (date - datetime.now(timezone.utc)).total_seconds()
+    return max(0.0, delay) if math.isfinite(delay) and delay >= 0 else None
+
+
+def _http_error(operation: str, status: int, body: bytes, headers) -> PlatformHTTPError:
+    """Retain diagnostic codes, never arbitrary response text that could echo secrets."""
+    code = None
+    try:
+        data = json.loads(body)
+    except (UnicodeDecodeError, ValueError):
+        match = re.fullmatch(rb"error code:\s*([A-Za-z0-9_.:-]{1,64})\s*", body)
+        code = _safe_service_code(match.group(1).decode("ascii")) if match else None
+    else:
+        if isinstance(data, dict):
+            code = _safe_service_code(data.get("code"))
+            error = data.get("error")
+            if code is None and isinstance(error, dict):
+                code = _safe_service_code(error.get("code")) or _safe_service_code(error.get("type"))
+    return PlatformHTTPError(operation, status, service_code=code,
+                             retry_after_s=_retry_after_seconds(headers.get("Retry-After")))
 
 
 def load_platform_key() -> str:
@@ -66,7 +122,7 @@ class PlatformClient:
             })
             response = connection.getresponse()
             if response.status != 200:
-                raise PlatformHTTPError(operation, response.status)
+                raise _http_error(operation, response.status, response.read(65_536), response.headers)
             data = json.load(response)
         except (OSError, http.client.HTTPException, ValueError):
             raise PlatformError(f"Open Math OS {operation} did not return a usable response.") from None
@@ -157,6 +213,28 @@ class ToolReport:
         })
         return activity
 
+    def delegation_job(self, job: dict) -> None:
+        report = json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else {}
+        report.setdefault("platform_turns", {})
+        report.setdefault("proof_council_calls", {})
+        entries = report.setdefault("delegation_jobs", {})
+        previous = entries.get(job["job_id"], {})
+        timeline = dict(previous.get("timeline", {}))
+        timeline.setdefault(job["state"], time.time())
+        entry = {
+            "request": {key: job[key] for key in ("role", "task", "draft_ref", "requested_at")},
+            "status": job["state"], "worker_sessions": job["worker_sessions"],
+            "outcome": job.get("result"), "artifact_paths": job["artifact_paths"],
+            "worker_usage": job.get("worker_usage", []), "error": job.get("error"),
+            "retry_count": job["retry_count"], "next_retry_at": job["next_retry_at"],
+            "archived_at": job["archived_at"], "cleanup_error": job["cleanup_error"],
+            "worker_directory": job["worker_directory"], "updated_at": job["updated_at"],
+            "timeline": timeline,
+        }
+        if entry != previous:
+            entries[job["job_id"]] = entry
+            save_json(self.path, report)
+
 
 def _tool_activity(records: list[dict]) -> dict:
     calls = []
@@ -188,6 +266,65 @@ def _tool_activity(records: list[dict]) -> dict:
     return {"tool_calls": calls, "ultramath_signals": signals}
 
 
+async def archive_run_sessions(turns: "PlatformTurns") -> list[dict]:
+    """Best-effort terminal cleanup of primary chats owned by this run."""
+    receipts = {}
+    role_paths = sorted(turns.directory.glob("chat-*.json"))
+    for path in role_paths:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if state.get("session"):
+            receipts[state["session"]] = path
+
+    # A clean exit saves any freshly completed pending turn before archiving.
+    for path in sorted(turns.directory.glob("*.json")):
+        if path.name.startswith("chat-") or path.name.endswith(".history.json"):
+            continue
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or "result" in state or not state.get("submitted_at"):
+            continue
+        if not state.get("session") or not state.get("prompt"):
+            continue
+        try:
+            await turns.turn(
+                path.stem, state["role"], state["prompt"], state["model"], state["effort"],
+                policy=state.get("policy", ""), wait_seconds=0,
+            )
+        except Exception:
+            # Reconciliation is best effort; report archival below without inventing a result.
+            pass
+
+    outcomes = []
+    for session, path in receipts.items():
+        current = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            await turns.client.call("session_set_archived", **turns.scope, session=session, archived=True)
+        except Exception as error:
+            current["archive_error"] = f"{type(error).__name__}: {error}"
+            outcome = {"session": session, "archived": False, "error": current["archive_error"]}
+        else:
+            current.pop("archive_error", None)
+            current["archived_at"] = time.time()
+            outcome = {"session": session, "archived": True}
+        save_json(path, current)
+        outcomes.append(outcome)
+    save_json(turns.directory / "session-cleanup.json", {"sessions": outcomes})
+    return outcomes
+
+
+def _matching_turn_inputs(saved: dict, expected: dict, *, completed: bool) -> bool:
+    metadata = ("scope", "role", "model", "effort")
+    if any(saved.get(key) != expected.get(key) for key in metadata):
+        return False
+    if not completed:
+        return saved.get("prompt") == expected.get("prompt")
+    marker = "Original mathematics problem:\n"
+    # Startup/MCP instructions may be upgraded without repeating a completed
+    # research turn. The mathematical assignment and supplied evidence cannot change.
+    if marker in saved.get("prompt", "") and marker in expected.get("prompt", ""):
+        return saved["prompt"].split(marker, 1)[1] == expected["prompt"].split(marker, 1)[1]
+    return saved.get("prompt") == expected.get("prompt")
+
+
 class PlatformTurns:
     def __init__(self, client: PlatformClient, scope: dict, directory: Path, *,
                  wait_seconds: float, registry: Path, poll_seconds: float = 3):
@@ -200,12 +337,12 @@ class PlatformTurns:
         self.report = ToolReport(directory / "tool-report.json")
 
     async def turn(self, name: str, role: str, prompt: str, model: str, effort: str, *,
-                   policy: str = "", wait_seconds: float | None = None) -> dict:
+                   policy: str = "", wait_seconds: float | None = None, on_poll=None) -> dict:
         path = self.directory / f"{name}.json"
         expected = {"scope": self.scope, "role": role, "prompt": prompt, "model": model, "effort": effort}
         if path.exists():
             state = json.loads(path.read_text(encoding="utf-8"))
-            if any(state[key] != value for key, value in expected.items()):
+            if not _matching_turn_inputs(state, expected, completed="result" in state):
                 raise PlatformError(f"Saved Platform turn {name} has different inputs.")
         else:
             state = {**expected, "marker": uuid4().hex}
@@ -219,6 +356,8 @@ class PlatformTurns:
             records = json.loads(history_path.read_text(encoding="utf-8")) if history_path.exists() else []
             return {**state["result"], **self.report.platform_turn(name, state, records, complete=True)}
 
+        if heavy:
+            compute_slot(self.registry, self.scope, state["marker"])
         session = state.get("session")
         role_path = self.directory / f"chat-{role}.json"
         if not session:
@@ -234,9 +373,8 @@ class PlatformTurns:
             save_json(path, state)
         scope = {**self.scope, "session": session}
 
-        if heavy:
-            compute_slot(self.registry, self.scope, state["marker"])
         if "submitted_at" not in state:
+            await self.client.call("session_set_archived", **self.scope, session=session, archived=False)
             self.report.platform_turn(name, state, [], complete=False)
             state["submitted_at"] = time.time()
             state["policy"] = policy
@@ -264,6 +402,8 @@ class PlatformTurns:
         cursor = state.get("after")
         deadline = time.monotonic() + (self.wait_seconds if wait_seconds is None else wait_seconds)
         while True:
+            if on_poll is not None:
+                await on_poll()
             try:
                 page = await self.client.call("session_history", **scope, after=cursor, limit=200)
             except PlatformError:

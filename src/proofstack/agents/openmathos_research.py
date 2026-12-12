@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from pathlib import Path
 import re
@@ -13,7 +14,11 @@ from pydantic import BaseModel, Field
 from proofstack.agent import Agent
 from proofstack.atomic import write_text_atomic
 from proofstack.openmathos import (
-    PlatformClient, PlatformError, PlatformPending, PlatformTurns, PlatformWaiting, ToolReport, load_platform_key, lock_run,
+    PlatformClient, PlatformError, PlatformPending, PlatformTurns, PlatformWaiting, ToolReport,
+    archive_run_sessions, load_platform_key, lock_run,
+)
+from proofstack.openmathos_delegate import (
+    DelegationDispatcher, DelegationHTTPServer, DelegationQueue, author_plugin_instructions,
 )
 
 
@@ -22,16 +27,42 @@ GLM = ("z-ai/glm-5.3", "max")
 MUSE = ("meta/muse-spark-open", "high")
 DEEPSEEK = ("deepseek/deepseek-v4.1-flash", "high")
 DELEGATION_POLICY = (
-    "Do not invoke Ultramath, swarm tools, native subagents, or other models directly. "
-    "Use only the tools assigned to your Proof Council role. As Author, use the Proof Council "
-    "<compute_agent> or <council> request for help when available. In other roles, pass requests "
-    "back to the Author through your response. Do not use PaperSeek."
+    "Delegation tools: `proofcouncil_delegate(role, task, draft_ref)` starts one compute or "
+    "independent-review job and immediately returns a job ID; `proofcouncil_job_status(job_id)` "
+    "returns its state and, when complete, its result and artifact paths. As Author, use these for "
+    "delegated computation/review, and ordinary read/edit/search/PDF/bounded-shell tools for your "
+    "own manuscript, sources and checks. Literature workers may use only hosted search/fetch. "
+    "Independent reviewers read only the named draft and artifacts, reporting missing inputs "
+    "instead of searching elsewhere. No PaperSeek, Ultramath, swarms, native subagents, reminders "
+    "or unmanaged future turns."
 )
 
 
 def _tag(text: str, name: str) -> str:
     match = re.search(rf"<{name}>\s*(.*?)\s*</{name}>", text, re.DOTALL | re.IGNORECASE)
     return match.group(1).strip() if match else ""
+
+
+NATIVE_SUBAGENT_TOOLS = {"agent", "create_agent", "delegate", "spawn_agent", "subagent", "wait_agent"}
+
+
+def author_tool_is_forbidden(tool: str) -> bool:
+    """Deny the explicitly excluded capabilities, not newly added research tools."""
+    normalized = tool.lower().replace("-", "_")
+    return ("paperseek" in normalized or "ultramath" in normalized
+            or normalized.startswith("swarm_") or normalized in NATIVE_SUBAGENT_TOOLS)
+
+
+def author_instructions_for_resume(directory: Path, name: str, current: str) -> str:
+    """Reconnect with the exact assignment of an already submitted Author turn."""
+    path = directory / f"{name}.json"
+    if not path.exists():
+        return current
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    marker = "Original mathematics problem:\n"
+    if marker not in saved.get("prompt", ""):
+        return current
+    return saved["prompt"].split(marker, 1)[0].removesuffix("\n\n")
 
 
 class OpenMathOSResearch(Agent):
@@ -67,14 +98,24 @@ class OpenMathOSResearch(Agent):
             raise PlatformError("Set the Open Math OS team and project in workflow inputs or the environment.")
         root = self.ctx.root_workdir
         registry = Path(os.environ.get("OPENMATHOS_COMPUTE_REGISTRY", root.parent / "openmathos-compute.sqlite3"))
-        turns = PlatformTurns(PlatformClient(load_platform_key()), {"team": team, "project": project},
-                              root / "platform", wait_seconds=inp.platform_wait_seconds, registry=registry)
+        client = PlatformClient(load_platform_key())
+        scope = {"team": team, "project": project}
+        turns = PlatformTurns(client, scope, root / "platform",
+                              wait_seconds=inp.platform_wait_seconds, registry=registry)
+        queue = DelegationQueue(root / "platform" / "delegation.sqlite3")
+        dispatcher = DelegationDispatcher(
+            client, scope, root, queue, registry, turns.report,
+            {"compute": KIMI, "review": GLM},
+        )
+        author_tools = ""
         work = f"proofcouncil/{root.name}"
         history = []
 
         async def ask(name, role, task, model=KIMI, *, tools=False):
             policy = DELEGATION_POLICY
-            if role == "literature":
+            if role == "author":
+                instructions = author_instructions_for_resume(turns.directory, name, author_tools)
+            elif role == "literature":
                 instructions = "Use only hosted web search and web fetch. Do not run code or spawn agents."
                 policy += (
                     " For literature search, use only search_web and web_fetch. "
@@ -83,13 +124,13 @@ class OpenMathOSResearch(Agent):
                 )
             elif tools:
                 instructions = (
-                    "Use hosted tools only for the assigned task. Keep all created files in "
-                    f"{work}/{name}. Use one thread, bound each command with timeout, and keep output small."
+                    "Delegated compute only: run bounded shell checks and create artifacts in "
+                    f"{work}/{name}, using one thread and small outputs. Do not delegate further."
                 )
             else:
                 instructions = (
-                    "Use the supplied text and evidence. Do not invoke tools, spawn agents, or run code. "
-                    "If a computation is needed, describe the exact check for the compute worker."
+                    "Review only: read the supplied text/evidence and give a clear accept/revise "
+                    "judgment. Do not delegate or run unrelated computation."
                 )
             while True:
                 self.tracker.check()
@@ -97,7 +138,7 @@ class OpenMathOSResearch(Agent):
                 wait = inp.platform_wait_seconds if remaining is None else min(inp.platform_wait_seconds, remaining)
                 try:
                     result = await turns.turn(name, role, f"{instructions}\n\n{task}", *model,
-                                              policy=policy, wait_seconds=wait)
+                                              policy=policy, wait_seconds=wait, on_poll=dispatcher.poll)
                 except PlatformWaiting:
                     if remaining is None or wait <= 0 or wait >= remaining:
                         raise
@@ -124,7 +165,9 @@ class OpenMathOSResearch(Agent):
                 calls = result["tool_calls"] or [{"name": name} for name in result["tools"]]
                 if any(call["name"] not in allowed and call.get("error_code") != "invalid_input" for call in calls):
                     raise PlatformError(f"Literature search invoked a tool outside its assignment. See {name}.")
-            elif not tools and result["tools"]:
+            elif role == "author" and any(author_tool_is_forbidden(tool) for tool in result["tools"]):
+                raise PlatformError(f"Author invoked a forbidden delegation tool. See {turns.report.path}.")
+            elif role != "author" and not tools and result["tools"]:
                 raise PlatformError(f"Platform role {role} invoked tools. See the {name} turn receipt.")
             if not result["text"]:
                 raise PlatformError(f"Platform role {role} finished without an answer. See the {name} turn receipt.")
@@ -134,7 +177,16 @@ class OpenMathOSResearch(Agent):
             return result["text"]
 
         with lock_run(turns.directory):
-            return await self._research(inp, ask, root, history, turns.report)
+            server = DelegationHTTPServer(queue)
+            try:
+                await server.start()
+                author_tools = author_plugin_instructions(queue.path, server.url)
+                return await self._research(inp, ask, root, history, turns.report)
+            finally:
+                try:
+                    await server.stop()
+                finally:
+                    await archive_run_sessions(turns)
 
     async def _research(self, inp: Inputs, ask, root: Path, history: list[dict], report: ToolReport) -> Outputs:
         async def framework(source, tool, targets, run, *, requested_by):
@@ -175,12 +227,25 @@ class OpenMathOSResearch(Agent):
             answer = await ask(f"{prefix}-author", "author",
                 f"{problem}\nPrevious draft:\n{draft}\nCritic feedback:\n{review}\n"
                 f"Supporting evidence:\n{chr(10).join(evidence)}\n\n"
-                "Develop or revise a rigorous proof. Return the full draft in <proof>...</proof> "
-                "and <ready>yes</ready> only when complete. Optionally request a concrete check in "
-                "<compute_agent>...</compute_agent> or independent advice in <council>...</council>.")
+                "Develop or revise a rigorous proof. Start the supplied delegation tools before drafting. "
+                "Use them for focused computation and independent advice, continue working while jobs run, "
+                "and retrieve their results before finalizing. Return the full draft in <proof>...</proof> "
+                "and <ready>yes</ready> only when complete. Delegated review is advisory and does not "
+                "replace the workflow's final fresh acceptance review.")
             draft = _tag(answer, "proof")
             if not draft:
-                raise PlatformError("The author returned no <proof> draft. See the Platform turn receipt.")
+                # A hosted turn can finish while awaiting workers. Preserve that receipt and
+                # continue its same role chat instead of making resume fail forever.
+                answer = await ask(f"{prefix}-author-continuation", "author",
+                    f"{problem}\nPrevious draft:\n{draft}\nCritic feedback:\n{review}\n"
+                    f"Supporting evidence:\n{chr(10).join(evidence)}\n\n"
+                    f"Your previous hosted turn closed while work was still in progress:\n{answer}\n\n"
+                    "Read the completed delegated-job results in this same conversation, finish "
+                    "the prepared revision, and return the full draft in <proof>...</proof> now. "
+                    "Do not end with a plan or a request to keep waiting.")
+                draft = _tag(answer, "proof")
+            if not draft:
+                raise PlatformError("The author returned no <proof> draft after continuation. See the Platform turn receipt.")
             write_text_atomic(root / "proof.txt", draft + "\n")
             request = _tag(answer, "compute_agent")
             if request:

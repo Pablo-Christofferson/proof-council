@@ -1,0 +1,11 @@
+workflow: proofstack.agents.openmathos_research.OpenMathOSResearch
+description: Book Ramsey continuation from the preserved 84-case draft and delegated search results.
+
+budget:
+  max_wallclock_s: 86400
+
+inputs:
+  problem: ''
+  max_rounds: 20
+  enable_council: false
+  enable_literature_search: true

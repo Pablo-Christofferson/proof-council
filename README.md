@@ -64,10 +64,39 @@ It admits two dedicated compute jobs per project. The coordinator starts
 standard Platform chats and directs each role to use Proof Council's
 delegation paths for compute and council requests.
 
-The Platform chat API currently supplies its own tools. The preset instructs
-the author, critics, and council to delegate computation, checks their
-recorded tool use, and asks compute workers to time-limit commands. OS-level
-per-worker limits depend on the hosted environment.
+The Author starts `proofcouncil-in-turn-delegation`, a project skill that
+connects an invocation-local MCP adapter to the coordinator's loopback
+Streamable HTTP endpoint. Its tools are `proofcouncil_delegate` and
+`proofcouncil_job_status`. Open Math OS exposes them to the model as
+`plugin-proofcouncil-delegation_proofcouncil_delegate` and
+`plugin-proofcouncil-delegation_proofcouncil_job_status`. The MCP endpoint gets
+no Platform key: it only accepts idempotent requests in the run's project-local
+SQLite queue and reads their status. Its loopback port is saved for resume.
+The coordinator polls this queue while the Author's hosted turn is still open,
+then launches a separate standard chat for each job. Compute uses Kimi K3.1 Pro
+Max and independent review uses GLM 5.3 Max. Compute dispatch shares the same
+two-seat registry as other Platform compute work, and every result, worker
+session and artifact path is added to the tool report. Delegated review does
+not replace the final fresh acceptance review.
+
+The Author may use ordinary hosted research tools alongside the two registered
+Proof Council tools; the coordinator rejects PaperSeek, native subagents, swarm
+tools and Ultramath rather than maintaining a fragile allowlist.
+
+Delegated `chat_say` submissions rejected with HTTP 429 remain running under
+the same job ID and worker session. The coordinator schedules up to six retries
+with exponential full-jitter backoff capped at 60 seconds and honors a longer
+`Retry-After` delay when supplied. Tool reports and job-status responses include
+`retry_count`, `next_retry_at`, and the latest error. HTTP receipts retain only
+safe service codes and parsed retry delays, never arbitrary response text that
+could echo credentials or prompts; other statuses still fail without a retry.
+
+After a one-shot delegated worker reaches a terminal result or failure, the
+coordinator calls `session_set_archived` to release its live-agent slot. Result,
+artifact and usage persistence happens first; a completed job is never changed
+back to pending for archive cleanup. Reports include `archived_at` and
+`cleanup_error`, and unsuccessful archive attempts are retried on later polling
+cycles. Reusable primary Author/critic chats are not archived mid-run.
 
 Built-in web search is enabled by default. Set
 `--input enable_literature_search=@false` to run without a search stage.
@@ -319,3 +348,9 @@ docker run --rm \
 Explicit `FIRSTPROOF_*` environment variables still override defaults.
 
 First Proof outputs include per-problem `.tex` files, `solutions.json`, `run_summary.json`, `token_usage.jsonl`, and detailed workflow traces under `/data/output/workflow_runs/`.
+
+For the Author delegation skill, copy this checkout's `.skill` directory into
+the actual project Files root before starting a run. It includes only
+`proofcouncil-in-turn-delegation`; ordinary research problem statements,
+run receipts, transcripts, and virtual environments are excluded from source
+control.

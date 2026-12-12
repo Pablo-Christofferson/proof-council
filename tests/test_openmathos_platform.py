@@ -6,7 +6,8 @@ import pytest
 from proofstack import BudgetSpec, RunContext
 from proofstack.agents import openmathos_research as research
 from proofstack.openmathos import (
-    PlatformError, PlatformPending, PlatformTurns, PlatformWaiting, ToolReport, compute_slot, lock_run,
+    PlatformError, PlatformPending, PlatformTurns, PlatformWaiting, ToolReport,
+    archive_run_sessions, compute_slot, lock_run,
 )
 
 
@@ -18,6 +19,8 @@ class FakePlatform:
         self.sent = 0
 
     async def call(self, operation, **payload):
+        if operation == "session_set_archived":
+            return {}
         if operation == "chat_create":
             return {"session": "one-chat"}
         if operation == "chat_say":
@@ -89,6 +92,10 @@ def test_two_turns_in_the_same_role_reuse_its_hosted_chat(tmp_path):
         texts = []
 
         async def call(self, operation, **payload):
+            if operation == "session_set_archived":
+                self.archived = getattr(self, "archived", [])
+                self.archived.append((payload["session"], payload["archived"]))
+                return {}
             if operation == "chat_create":
                 self.created += 1
                 return {"session": "one-critic"}
@@ -112,6 +119,11 @@ def test_two_turns_in_the_same_role_reuse_its_hosted_chat(tmp_path):
         result = asyncio.run(turns.turn(f"round-{index}", "critic-1", f"Draft {index}", "kimi", "max"))
         assert result["text"] == f"review {index}"
     assert client.created == 1
+    assert client.archived == [("one-critic", False), ("one-critic", False)]
+    cleaned = asyncio.run(archive_run_sessions(turns))
+    assert cleaned == [{"session": "one-critic", "archived": True}]
+    assert client.archived[-1] == ("one-critic", True)
+    assert json.loads((tmp_path / "session-cleanup.json").read_text())["sessions"] == cleaned
 
 
 def test_stateful_kimi_critic_revisits_draft_after_independent_rejection(tmp_path):
@@ -135,13 +147,31 @@ def test_stateful_kimi_critic_revisits_draft_after_independent_rejection(tmp_pat
     assert "Missing a base case" in calls[3][2]
 
 
+from proofstack.agents.openmathos_research import author_tool_is_forbidden
+
+
+def test_author_tool_denylist_admits_research_tools_and_blocks_excluded_delegation():
+    allowed = [
+        "skills_load", "mcp_connect", "web_curl", "web_fetch", "search_web", "pdf_extract",
+        "shell_exec", "fs_read", "fs_edit", "platform_request", "view_image",
+        "plugin-proofcouncil-delegation_proofcouncil_delegate",
+        "plugin-proofcouncil-delegation_proofcouncil_job_status",
+    ]
+    assert all(not author_tool_is_forbidden(tool) for tool in allowed)
+    forbidden = [
+        "paperseek_search", "ultramath_start", "swarm_status", "delegate", "spawn_agent",
+        "subagent", "create_agent", "wait_agent",
+    ]
+    assert all(author_tool_is_forbidden(tool) for tool in forbidden)
+
+
 def test_silent_platform_model_fallback_does_not_pass_as_requested_model(tmp_path, monkeypatch):
     workflow = research.OpenMathOSResearch(RunContext.create(root_workdir=tmp_path, flat=True))
     monkeypatch.setattr(research, "load_platform_key", lambda: "unused")
 
-    async def fallback(*args, policy, wait_seconds):
-        assert "Do not invoke Ultramath" in policy
-        assert "Do not use PaperSeek" in policy
+    async def fallback(*args, policy, wait_seconds, on_poll):
+        assert "Ultramath" in policy
+        assert "PaperSeek" in policy
         return {"message_id": "message", "text": "<proof>Draft</proof>", "tools": [],
                 "usage": [{"served_by": "other model", "reasoning_effort": "max"}],
                 "tool_calls": [], "ultramath_signals": []}
@@ -158,12 +188,16 @@ def test_search_reconnects_on_poll_window_and_retains_rejected_tool_attempts(tmp
     monkeypatch.setattr(research, "load_platform_key", lambda: "unused")
     polled = []
 
-    async def turn(self, name, role, prompt, model, effort, *, policy, wait_seconds):
+    async def turn(self, name, role, prompt, model, effort, *, policy, wait_seconds, on_poll):
         polled.append(name)
         if name == "literature" and polled.count("literature") == 1:
             raise PlatformWaiting("the hosted turn is still running")
         text = {"literature": "Evidence", "round-01-author": "<proof>Draft</proof><ready>yes</ready>"}
-        tools = ["platform_request", "search_web"] if role == "literature" else []
+        tools = ["platform_request", "search_web"] if role == "literature" else (
+            ["skills_load", "mcp_connect", "plugin-proofcouncil-delegation_proofcouncil_delegate",
+             "plugin-proofcouncil-delegation_proofcouncil_job_status", "search_web", "web_fetch",
+             "pdf_extract", "shell_exec", "fs_read", "fs_edit"] if role == "author" else []
+        )
         return {
             "message_id": name, "text": text.get(name, "<verdict>accept</verdict>"), "tools": tools,
             "usage": [{"served_by": model, "reasoning_effort": effort}], "ultramath_signals": [],
@@ -232,3 +266,26 @@ def test_default_search_and_framework_tool_reporting(tmp_path, enable_council):
     council = entries["round-01-author:council"]
     assert council["status"] == ("completed" if enable_council else "disabled")
     assert sum(target in calls for target in council["targets"]) == (3 if enable_council else 0)
+
+
+def test_saved_incomplete_author_turn_gets_a_continuation_instead_of_blocking_resume(tmp_path):
+    workflow = research.OpenMathOSResearch(RunContext.create(root_workdir=tmp_path, flat=True))
+    calls = []
+
+    async def ask(name, role, task, model=research.KIMI, *, tools=False):
+        calls.append((name, role, task))
+        if name == "round-01-author":
+            return "The review is still running; I will continue once its result is ready."
+        if name == "round-01-author-continuation":
+            assert role == "author"
+            assert "same conversation" in task
+            return "<proof>Verified partial result</proof><ready>no</ready>"
+        return "<verdict>revise</verdict>"
+
+    inputs = workflow.Inputs(problem="Prove the claim.", problem_id="claim", max_rounds=1,
+                             enable_literature_search=False)
+    result = asyncio.run(workflow._research(inputs, ask, tmp_path, [], ToolReport(tmp_path / "report.json")))
+    assert not result.accepted
+    assert [name for name, _, _ in calls] == [
+        "round-01-author", "round-01-author-continuation", "round-01-critic",
+    ]

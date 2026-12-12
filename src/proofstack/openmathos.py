@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import http.client
@@ -154,7 +154,7 @@ def compute_slot(path: Path, project: dict, owner: str, *, release: bool = False
     """Keep a slot claimed while its remote turn may still be running."""
     path.parent.mkdir(parents=True, exist_ok=True)
     scope = (project["team"], project["project"])
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE IF NOT EXISTS compute (team TEXT, project TEXT, owner TEXT, "
                    "PRIMARY KEY (team, project, owner))")
         db.execute("BEGIN IMMEDIATE")
@@ -336,6 +336,25 @@ class PlatformTurns:
         self.poll_seconds = poll_seconds
         self.report = ToolReport(directory / "tool-report.json")
 
+    async def _prepare_submission(self, name: str, state: dict, role_path: Path, policy: str) -> None:
+        if not state.get("session"):
+            if role_path.exists():
+                previous = json.loads(role_path.read_text(encoding="utf-8"))
+                state["session"] = previous["session"]
+                state["after"] = previous.get("after")
+            else:
+                title = f"Proof Council {self.directory.parent.name} {state['role']}"
+                chat = await self.client.call("chat_create", **self.scope, title=title)
+                state["session"] = chat["session"]
+                save_json(role_path, {"session": state["session"]})
+            save_json(self.directory / f"{name}.json", state)
+
+        await self.client.call("session_set_archived", **self.scope, session=state["session"], archived=False)
+        self.report.platform_turn(name, state, [], complete=False)
+        state["submitted_at"] = time.time()
+        state["policy"] = policy
+        save_json(self.directory / f"{name}.json", state)
+
     async def turn(self, name: str, role: str, prompt: str, model: str, effort: str, *,
                    policy: str = "", wait_seconds: float | None = None, on_poll=None) -> dict:
         path = self.directory / f"{name}.json"
@@ -358,30 +377,18 @@ class PlatformTurns:
 
         if heavy:
             compute_slot(self.registry, self.scope, state["marker"])
-        session = state.get("session")
         role_path = self.directory / f"chat-{role}.json"
-        if not session:
-            if role_path.exists():
-                previous = json.loads(role_path.read_text(encoding="utf-8"))
-                session = previous["session"]
-                state["after"] = previous.get("after")
-            else:
-                chat = await self.client.call("chat_create", **self.scope, title=f"Proof Council {self.directory.parent.name} {role}")
-                session = chat["session"]
-                save_json(role_path, {"session": session})
-            state["session"] = session
-            save_json(path, state)
-        scope = {**self.scope, "session": session}
-
         if "submitted_at" not in state:
-            await self.client.call("session_set_archived", **self.scope, session=session, archived=False)
-            self.report.platform_turn(name, state, [], complete=False)
-            state["submitted_at"] = time.time()
-            state["policy"] = policy
-            save_json(path, state)
+            try:
+                await self._prepare_submission(name, state, role_path, policy)
+            except BaseException:
+                # Only chat_say can start compute. A lost acknowledgement must retain its slot.
+                if heavy:
+                    compute_slot(self.registry, self.scope, state["marker"], release=True)
+                raise
             try:
                 ack = await self.client.call(
-                    "chat_say", **scope, model=model, reasoning_effort=effort,
+                    "chat_say", **self.scope, session=state["session"], model=model, reasoning_effort=effort,
                     reasoning_mode="standard",
                     text=f"[Proof Council turn {state['marker']}]\n" + (f"{policy}\n\n" if policy else "") + prompt,
                 )
@@ -398,6 +405,8 @@ class PlatformTurns:
                 state["message_id"] = ack.get("message_id")
                 save_json(path, state)
 
+        session = state["session"]
+        scope = {**self.scope, "session": session}
         records = []
         cursor = state.get("after")
         deadline = time.monotonic() + (self.wait_seconds if wait_seconds is None else wait_seconds)

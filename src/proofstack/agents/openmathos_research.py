@@ -180,7 +180,7 @@ class OpenMathOSResearch(Agent):
             server = DelegationHTTPServer(queue)
             try:
                 await server.start()
-                author_tools = author_plugin_instructions(queue.path, server.url)
+                author_tools = author_plugin_instructions(server.url)
                 return await self._research(inp, ask, root, history, turns.report)
             finally:
                 try:

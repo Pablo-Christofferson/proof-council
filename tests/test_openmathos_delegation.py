@@ -113,6 +113,29 @@ def test_job_finishes_while_author_turn_is_open(tmp_path, role, model):
     assert set(entry["timeline"]) == {"running", "completed"}
 
 
+def test_overlapping_council_polls_dispatch_a_job_only_once(tmp_path):
+    class SlowPlatform(DelegatingPlatform):
+        async def call(self, operation, **payload):
+            if operation == "chat_create":
+                await asyncio.sleep(0)
+            return await super().call(operation, **payload)
+
+    queue = DelegationQueue(tmp_path / "delegation.sqlite3")
+    job = queue.submit("review", "Check the estimate", "draft")
+    client = SlowPlatform()
+    dispatcher = DelegationDispatcher(
+        client, {"team": "t", "project": "p"}, tmp_path, queue,
+        tmp_path / "compute.sqlite3", ToolReport(tmp_path / "report.json"), {"review": ("glm", "max")},
+    )
+
+    async def poll_together():
+        await asyncio.gather(dispatcher.poll(), dispatcher.poll(), dispatcher.poll())
+
+    asyncio.run(poll_together())
+    assert len(client.created) == len(client.sent) == 1
+    assert queue.get(job["job_id"])["worker_sessions"] == ["session-1"]
+
+
 def test_concurrent_duplicate_submissions_create_only_one_job(tmp_path):
     queue = DelegationQueue(tmp_path / "delegation.sqlite3")
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -142,8 +165,8 @@ def test_existing_two_compute_slots_limit_queue_dispatch(tmp_path):
     assert not dispatcher.client.created
 
 
-def test_author_startup_uses_project_queue_and_no_credentials(tmp_path):
-    instructions = author_plugin_instructions(tmp_path / "delegation.sqlite3", "http://127.0.0.1:8765/mcp")
+def test_author_startup_uses_loopback_endpoint_and_no_credentials():
+    instructions = author_plugin_instructions("http://127.0.0.1:8765/mcp")
     assert "proofcouncil-in-turn-delegation" in instructions
     assert '"name": "proofcouncil-delegation"' in instructions
     assert '"tools": [' in instructions

@@ -78,6 +78,25 @@ def test_resume_reconciles_only_the_new_turn_and_never_resubmits(tmp_path, lose_
         asyncio.run(resumed.turn(*args[:2], "Different check", *args[3:]))
 
 
+@pytest.mark.parametrize("failure", ["chat_create", "session_set_archived"])
+def test_compute_setup_failure_releases_unsubmitted_slot(tmp_path, failure):
+    class BrokenSetup(FakePlatform):
+        async def call(self, operation, **payload):
+            if operation == failure:
+                raise PlatformError("setup failed")
+            return await super().call(operation, **payload)
+
+    client = BrokenSetup()
+    project = {"team": "t", "project": "p"}
+    registry = tmp_path / "compute.sqlite3"
+    turns = PlatformTurns(client, project, tmp_path, wait_seconds=0, registry=registry)
+    with pytest.raises(PlatformError, match="setup failed"):
+        asyncio.run(turns.turn("initial", "compute", "Check the lemma", "kimi", "max"))
+    assert client.sent == 0
+    compute_slot(registry, project, "one")
+    compute_slot(registry, project, "two")
+
+
 def test_run_lock_excludes_second_coordinator_and_releases_on_exit(tmp_path):
     with lock_run(tmp_path):
         with pytest.raises(PlatformPending, match="Another coordinator"), lock_run(tmp_path):

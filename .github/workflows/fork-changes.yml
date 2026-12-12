@@ -1,0 +1,31 @@
+name: Fork summary
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check-summary:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check that the fork summary changed
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE" == 0000000000000000000000000000000000000000 ]]; then
+            BASE=HEAD^
+          fi
+          git rev-parse --verify "$BASE^{commit}"
+          if [[ ! -s docs/fork_changes.md ]] || git diff --quiet "$BASE" HEAD -- docs/fork_changes.md; then
+            echo "::error file=docs/fork_changes.md::Update the fork summary with this change."
+            exit 1
+          fi

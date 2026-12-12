@@ -16,6 +16,8 @@
 
 ProofCouncil helps you run configurable proof agents, inspect execution traces, review costs, and iterate on workflow presets locally.
 
+See [Fork changes](docs/fork_changes.md) for what this branch adds to ETH SRI’s ProofCouncil.
+
 ## Quick Start
 
 This repository contains the workflow implementation and generic examples, not
@@ -64,8 +66,10 @@ It admits two dedicated compute jobs per project. The coordinator starts
 standard Platform chats and directs each role to use Proof Council's
 delegation paths for compute and council requests.
 
-The Author starts `proofcouncil-in-turn-delegation`, a project skill that
-connects an invocation-local MCP adapter to the coordinator's loopback
+Before starting a run, copy this checkout’s `.skill` directory into the
+Open Math OS project Files root. The Author uses the
+`proofcouncil-in-turn-delegation` skill to connect an invocation-local MCP
+adapter to the coordinator's loopback
 Streamable HTTP endpoint. Its tools are `proofcouncil_delegate` and
 `proofcouncil_job_status`. Open Math OS exposes them to the model as
 `plugin-proofcouncil-delegation_proofcouncil_delegate` and
@@ -110,8 +114,8 @@ turns link to their raw Platform history. An Ultramath flag reflects tool or
 runtime signals visible in that history. Platform chat tokens are recorded
 when reported. Dollar cost is unknown when the Platform history omits it.
 
-The coordinator can wait up to five hours within the preset's run-time
-budget. A 15-minute polling window refreshes the connection to the same
+The default research preset allows three rounds and up to five hours.
+A 15-minute polling window refreshes the connection to the same
 Platform turn without sending another message. Reconnects appear in
 `events.jsonl`.
 
@@ -348,9 +352,3 @@ docker run --rm \
 Explicit `FIRSTPROOF_*` environment variables still override defaults.
 
 First Proof outputs include per-problem `.tex` files, `solutions.json`, `run_summary.json`, `token_usage.jsonl`, and detailed workflow traces under `/data/output/workflow_runs/`.
-
-For the Author delegation skill, copy this checkout's `.skill` directory into
-the actual project Files root before starting a run. It includes only
-`proofcouncil-in-turn-delegation`; ordinary research problem statements,
-run receipts, transcripts, and virtual environments are excluded from source
-control.

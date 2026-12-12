@@ -29,7 +29,7 @@ async def main(args):
             {"compute": ("moonshotai/kimi-k3.1-pro", "max"), "review": ("z-ai/glm-5.3", "max")},
         )
         prompt = (
-            author_plugin_instructions(queue.path, server.url)
+            author_plugin_instructions(server.url)
             + "\n\nThis is a bounded tool smoke, not a proof run. Connect and delegate exactly one "
             "review job with task 'Independently confirm that 2 + 2 = 4; answer CONFIRMED.' and "
             "draft_ref 'smoke-arithmetic'. Continue by polling its job status until complete. "
@@ -49,7 +49,8 @@ async def main(args):
         job_id, entry = next(iter(entries.items()))
         assert entry["status"] == "completed", entry
         assert entry["worker_sessions"], entry
-        assert entry["worker_sessions"][0] != result["message_id"]
+        author_session = json.loads((turns.directory / "author.json").read_text(encoding="utf-8"))["session"]
+        assert author_session not in entry["worker_sessions"]
         allowed = {
             "skills_load", "mcp_connect", "plugin-proofcouncil-delegation_proofcouncil_delegate",
             "plugin-proofcouncil-delegation_proofcouncil_job_status",

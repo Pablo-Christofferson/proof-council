@@ -120,6 +120,10 @@ single plain command auto-approves; a bundled one does not.
 
 ## Conventions
 
+- Update [Fork changes](docs/fork_changes.md) in the same commit as every
+  repository change, including tests, configuration and documentation. Revise
+  the relevant paragraph to explain the effect and why it matters. Keep it
+  short, fold in superseded details, and check the staged diff before committing.
 - **Minimalistic code.** No premature abstraction. A bug fix is a bug
   fix; don't slip in a refactor.
 - **No comments unless they explain a non-obvious *why*.** Names should

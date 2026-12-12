@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
+from contextlib import closing, contextmanager, nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -63,12 +63,12 @@ class DelegationQueue:
             if "cleanup_error" not in columns:
                 db.execute("ALTER TABLE delegation_jobs ADD COLUMN cleanup_error TEXT")
 
-    def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA busy_timeout=10000")
-        return db
+    @contextmanager
+    def _connect(self):
+        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA journal_mode=WAL")
+            yield db
 
     @staticmethod
     def _validate(role: str, task: str, draft_ref: str) -> None:
@@ -316,6 +316,7 @@ class DelegationDispatcher:
         self.report = report
         self.models = models
         self.poll_seconds = poll_seconds
+        self._poll_lock = asyncio.Lock()
 
     def _worker_directory(self, job_id: str) -> Path:
         if not re.fullmatch(r"pcjob-[0-9a-f]{32}", job_id):
@@ -332,6 +333,14 @@ class DelegationDispatcher:
                 self.queue.record_session(job["job_id"], state["session"])
 
     async def poll(self) -> None:
+        # Concurrent council turns share one dispatcher and the same worker receipts.
+        if self._poll_lock.locked():
+            return
+        async with self._poll_lock:
+            await self._dispatch_pending()
+            await self.archive_completed_workers()
+
+    async def _dispatch_pending(self) -> None:
         for job in self.queue.pending():
             job_id = job["job_id"]
             if job["next_retry_at"] is not None and job["next_retry_at"] > time.time():
@@ -402,7 +411,6 @@ class DelegationDispatcher:
                 ) if artifacts.exists() else []
                 self.queue.complete(job_id, result["text"], artifact_paths, result["usage"])
             self.report.delegation_job(self.queue.get(job_id))
-        await self.archive_completed_workers()
 
     async def archive_completed_workers(self) -> None:
         """Release one-shot agents only after their result or terminal failure is durable."""
@@ -421,7 +429,7 @@ class DelegationDispatcher:
             self.report.delegation_job(self.queue.get(job_id))
 
 
-def author_plugin_instructions(queue: Path, url: str) -> str:
+def author_plugin_instructions(url: str) -> str:
     """Instructions are data, not credentials: the MCP endpoint never receives the Platform key."""
     request = {
         "name": "proofcouncil-delegation",
@@ -439,4 +447,3 @@ def author_plugin_instructions(queue: Path, url: str) -> str:
         "work, and retrieve completed results before finalizing. Repeating identical delegate "
         "arguments reuses the same job; do not create a replacement job merely to poll it."
     )
-

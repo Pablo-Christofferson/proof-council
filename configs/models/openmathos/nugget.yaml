@@ -1,0 +1,6 @@
+base: models/openmathos/strategy
+model: deepseek/deepseek-v4.1-flash
+reasoning_effort: none
+max_tokens: 256
+temperature: 1.0
+top_p: 0.9

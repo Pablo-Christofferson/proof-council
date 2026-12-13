@@ -1,0 +1,13 @@
+api: custom
+base_url: https://os.openmathmodel.org/v1
+api_key_env: OPENMATHOS_API_KEY
+extra_headers:
+  User-Agent: ProofCouncil/0.1 (OpenAI-compatible client)
+model: moonshotai/kimi-k3.1-pro
+reasoning_effort: max
+max_tokens: 16384
+read_cost: 0
+write_cost: 0
+max_retries_inner: 0
+max_retries: 1
+throw_error_on_failure: true

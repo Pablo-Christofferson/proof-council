@@ -13,6 +13,12 @@ the draft ready and both the regular critic and a fresh reviewer to accept it.
 The default limit is three rounds or five hours. The book continuation preset
 allows 20 rounds or 24 hours.
 
+An optional [strategy stage](strategy.md) now runs between search and drafting.
+The paper mode samples overlapping groups of strategies with their critiques.
+The diversity mode first has DeepSeek Flash suggest short ideas and Kimi group
+duplicates and develop one card per group. Both give the author a synthesis
+and its critique. The review and acceptance rules stay the same.
+
 ## Delegation and recovery
 
 The author can keep working while separate chats compute or review a specific
@@ -23,7 +29,12 @@ results before the coordinator archives worker chats.
 Run receipts let the coordinator reconnect after an interruption without
 resending a submitted prompt. The run directory holds the draft, turn history
 and `platform/tool-report.json`. Delegated worker usage appears separately in
-the report. The workflow’s token and cost totals cover the primary turns only.
+the report. Workflow totals include primary turns and strategy calls. The
+Model API configs assume free compute.
+
+After every 32 worker chats, wait for all work to stop, then manually archive
+and unarchive the worker **project**. An Open Math OS bug can keep archived
+chats counting against the limit. Project resets are not automated.
 
 ## Maintenance
 

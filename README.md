@@ -46,6 +46,12 @@ Codex and Claude Code logins with paid API fallback disabled.
 
 ### Open Math OS
 
+**Every 32 worker chats**, let all work in the worker project finish, then
+manually archive and unarchive the **project** before launching more chats.
+An Open Math OS bug can leave archived chats counting toward the 32-session
+limit. Archiving individual chats is insufficient. Project archival interrupts
+everyone's active work. ProofCouncil does not automate this reset.
+
 Use the `openmathos_research` preset with a Platform API key in
 `OPENMATHOS_PLATFORM_KEY` or `~/.config/openmathos/platform.key` (mode 0600
 on Linux). Set `OPENMATHOS_TEAM` and `OPENMATHOS_PROJECT` to the target
@@ -55,6 +61,10 @@ project. Run and resume with the same output location and run ID.
 uv run python scripts/run_workflow.py --workflow openmathos_research \
   --problem problem.tex --run-id math-research
 ```
+
+To explore strategies between literature search and drafting, see
+[Strategy exploration](docs/strategy.md) for the Stellar Colosseum tree,
+the prefilled idea variant, and small runs of both. The stage is off by default.
 
 The researcher, critics, and compute worker run as Platform chats. The
 coordinator keeps submission receipts, selected turn history, token usage,

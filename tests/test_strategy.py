@@ -198,7 +198,8 @@ def test_actual_model_api_wire_format(tmp_path, monkeypatch):
         })
 
     async def hosted(name, role, prompt, model):
-        return "hosted reply"
+        assert "nominate up to" not in prompt
+        return "hosted reply <retain>level-0-1</retain>" if name.endswith("-1") else "critique"
 
     monkeypatch.setenv("OPENMATHOS_API_KEY", "offline")
     monkeypatch.setattr(api_client.APIClient, "_sleep", lambda *args: None)
@@ -206,7 +207,9 @@ def test_actual_model_api_wire_format(tmp_path, monkeypatch):
     cfg = StrategyConfig(mode="diversity", candidates=1, widths=[1])
     with openai.OpenAI(api_key="offline", http_client=httpx.Client(transport=httpx.MockTransport(handle))) as sdk:
         monkeypatch.setattr(api_client, "OpenAI", lambda **kwargs: sdk)
-        asyncio.run(wf._strategy(cfg, hosted, tmp_path, "fixture", []))
+        handoff = asyncio.run(wf._strategy(cfg, hosted, tmp_path, "fixture", []))
+    assert "Alternative" not in handoff and "<retain>" not in handoff
+    assert read(tmp_path / "summary.json")["alternatives"] == []
     assert len(requests) == 4
     flash, *heavy = requests
     assert flash["reasoning_effort"] == "none" and flash["top_p"] == 0.9

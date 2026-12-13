@@ -17,7 +17,8 @@ An optional [strategy stage](strategy.md) now runs between search and drafting.
 The paper mode samples overlapping groups of strategies with their critiques.
 The diversity mode first has DeepSeek Flash suggest short ideas and Kimi group
 duplicates and develop one card per group. Both give the author a synthesis
-and its critique. The review and acceptance rules stay the same.
+and its critique. A single sampled card cannot also be passed to the author
+as an alternative. The review and acceptance rules stay the same.
 
 ## Delegation and recovery
 

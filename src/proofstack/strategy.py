@@ -163,12 +163,13 @@ async def explore(cfg: StrategyConfig, directory: Path, context: str, complete) 
         is_root = level == len(cfg.widths)
         shortlist = is_root and cfg.mode == "diversity"
         instructions = f"{task}\n\n{CARD}"
-        if shortlist:
+        if shortlist and len(children) > 1:
             instructions += f"\n{SHORTLIST}"
         card = await ask(name, instructions, hosted=is_root)
         if shortlist:
             nominated = re.findall(r"<retain>\s*(level-\d+-\d+)\s*</retain>", card)
-            retained.extend([child for child in children if child["id"] in nominated][:2])
+            if len(children) > 1:
+                retained.extend([child for child in children if child["id"] in nominated][:2])
             card = re.sub(r"<retain>.*?</retain>", "", card).strip()
             if not card:
                 raise PlatformError("Strategy synthesis returned only nominations.")

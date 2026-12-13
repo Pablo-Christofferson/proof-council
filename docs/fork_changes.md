@@ -33,9 +33,12 @@ and `platform/tool-report.json`. Delegated worker usage appears separately in
 the report. Workflow totals include primary turns and strategy calls. The
 Model API configs assume free compute.
 
-After every 32 worker chats, wait for all work to stop, then manually archive
-and unarchive the worker **project**. An Open Math OS bug can keep archived
-chats counting against the limit. Project resets are not automated.
+An Open Math OS bug can keep archived chats counting against the limit.
+Dedicated projects can [opt into automatic reset](../README.md#automatic-project-reset).
+At 32 distinct hosted chats the coordinators pause new submissions, finish
+active turns, archive and unarchive the project once, then resume queued
+work. The shared checkpoint also handles interrupted resets. Other projects
+still require a manual reset.
 
 ## Maintenance
 

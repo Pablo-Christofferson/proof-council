@@ -46,11 +46,10 @@ Codex and Claude Code logins with paid API fallback disabled.
 
 ### Open Math OS
 
-**Every 32 worker chats**, let all work in the worker project finish, then
-manually archive and unarchive the **project** before launching more chats.
-An Open Math OS bug can leave archived chats counting toward the 32-session
-limit. Archiving individual chats is insufficient. Project archival interrupts
-everyone's active work. ProofCouncil does not automate this reset.
+An Open Math OS bug can keep archived chats counting toward the 32-session
+limit. By default, wait for all work to finish and manually archive and
+unarchive the **project** every 32 worker chats. To automate this for a
+dedicated worker project, see [Automatic project reset](#automatic-project-reset).
 
 Use the `openmathos_research` preset with a Platform API key in
 `OPENMATHOS_PLATFORM_KEY` or `~/.config/openmathos/platform.key` (mode 0600
@@ -75,6 +74,37 @@ targeting one project, use one outputs root or set
 It admits two dedicated compute jobs per project. The coordinator starts
 standard Platform chats and directs each role to use Proof Council's
 delegation paths for compute and council requests.
+
+#### Automatic project reset
+
+Add `--input auto_reset_project=@true` to `openmathos_research` only for a
+project reserved for these workers. **Archiving stops all tasks in the
+project.** Use a manager credential and enable the option on every run
+sharing the project, including resumes. Use the same host and
+`OPENMATHOS_COMPUTE_REGISTRY` path for all of them. Start with an idle
+project. Keep other users, reminders and unrelated background processes
+out of it. Open Math OS does not restart those tasks on unarchive.
+
+The coordinator counts distinct hosted sessions used since the last reset,
+including individually archived chats. Reusing a chat counts once per cycle.
+Stateless Model API calls, including the 32 Flash samples, use no chat slots.
+At 32, new hosted submissions wait while existing turns finish and save their
+results. A blocked delegated job keeps its ID. The author can yield its turn
+and return to the same conversation after the job finishes. One coordinator
+archives the project and restores it, then queued submissions continue.
+A confirmed `vm_limit_exceeded` refusal can trigger an earlier reset if
+the local count misses older sessions. Ordinary rate limits do not trigger it.
+
+The [Platform API](https://os.openmathmodel.org/v1/openapi.json) does not
+expose an exact live-agent count. Inspect `capacity.json` under
+`<registry>.projects/<scope hash>/` for the phase, completed cycles and
+in-flight receipt paths. An uncertain submission holds its place until its
+owner reconciles it. Resume the same run with its original registry after an
+interruption. The coordinator checks project state before retrying a reset.
+An unknown unarchived chat, including a hidden one, blocks the archive.
+Check that chat, let it finish and archive it before resuming.
+
+#### Author delegation
 
 Before starting a run, copy this checkout’s `.skill` directory into the
 Open Math OS project Files root. The Author uses the

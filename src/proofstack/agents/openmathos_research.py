@@ -14,9 +14,10 @@ from pydantic import BaseModel, Field
 from proofstack.agent import Agent
 from proofstack.atomic import write_text_atomic
 from proofstack.openmathos import (
-    PlatformClient, PlatformError, PlatformPending, PlatformTurns, PlatformWaiting, ToolReport,
+    PlatformClient, PlatformError, PlatformPending, PlatformTurns, PlatformWaiting, ProjectDraining, ToolReport,
     archive_run_sessions, load_platform_key, lock_run, save_json,
 )
+from proofstack.openmathos_capacity import ProjectCapacity
 from proofstack.openmathos_delegate import (
     DelegationDispatcher, DelegationHTTPServer, DelegationQueue, author_plugin_instructions,
 )
@@ -81,6 +82,7 @@ class OpenMathOSResearch(Agent):
         initial_compute_request: str = ""
         enable_council: bool = False
         enable_literature_search: bool = True
+        auto_reset_project: bool = False
         strategy: StrategyConfig | None = None
 
     class Outputs(BaseModel):
@@ -105,12 +107,14 @@ class OpenMathOSResearch(Agent):
         registry = Path(os.environ.get("OPENMATHOS_COMPUTE_REGISTRY", root.parent / "openmathos-compute.sqlite3"))
         client = PlatformClient(load_platform_key())
         scope = {"team": team, "project": project}
+        capacity = ProjectCapacity(client, scope, registry) if inp.auto_reset_project else None
         turns = PlatformTurns(client, scope, root / "platform",
-                              wait_seconds=inp.platform_wait_seconds, registry=registry)
+                              wait_seconds=inp.platform_wait_seconds, registry=registry, capacity=capacity)
         queue = DelegationQueue(root / "platform" / "delegation.sqlite3")
         dispatcher = DelegationDispatcher(
             client, scope, root, queue, registry, turns.report,
             {"compute": KIMI, "review": GLM},
+            capacity=capacity,
         )
         author_tools = ""
         work = f"proofcouncil/{root.name}"
@@ -147,6 +151,11 @@ class OpenMathOSResearch(Agent):
                 try:
                     result = await turns.turn(name, role, f"{instructions}\n\n{task}", *model,
                                               policy=policy, wait_seconds=wait, on_poll=dispatcher.poll)
+                except ProjectDraining:
+                    await dispatcher.poll()
+                    if wait <= 0:
+                        raise
+                    await asyncio.sleep(min(wait, turns.poll_seconds))
                 except PlatformWaiting:
                     if remaining is None or wait <= 0 or wait >= remaining:
                         raise
@@ -182,6 +191,18 @@ class OpenMathOSResearch(Agent):
             last_call = result["usage"][-1] if result["usage"] else {}
             if (last_call.get("served_by"), last_call.get("reasoning_effort")) != model:
                 raise PlatformError(f"Platform role {role} did not report the requested model and effort.")
+            if capacity:
+                await capacity.maintain()
+                if role == "author":
+                    while queue.pending():
+                        self.tracker.check()
+                        await dispatcher.poll()
+                        if queue.pending():
+                            await asyncio.sleep(turns.poll_seconds)
+                    if result["text"].strip().endswith("<project_pause/>"):
+                        return await ask(name + "-resume", role,
+                            task + "\nThe project is active. Retrieve the saved job IDs from your previous turn "
+                            "and continue using their results. Do not resubmit them.", model)
             return result["text"]
 
         with lock_run(turns.directory):
@@ -189,6 +210,12 @@ class OpenMathOSResearch(Agent):
             try:
                 await server.start()
                 author_tools = author_plugin_instructions(server.url)
+                if capacity:
+                    author_tools += (
+                        "\nIf a job status reports project_draining, save your work and list the pending "
+                        "job IDs. Immediately end your turn with <project_pause/>. The coordinator will "
+                        "resume this conversation when the workers finish."
+                    )
                 return await self._research(inp, ask, root, history, turns.report)
             finally:
                 try:

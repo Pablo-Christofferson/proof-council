@@ -32,6 +32,10 @@ class PlatformWaiting(PlatformPending):
     """A polling window expired while the same hosted turn could still finish."""
 
 
+class ProjectDraining(PlatformPending):
+    """Defer new submissions, but continue polling existing turns."""
+
+
 class PlatformHTTPError(PlatformError):
     def __init__(self, operation: str, status: int, *, service_code: str | None = None,
                  retry_after_s: float | None = None):
@@ -327,12 +331,13 @@ def _matching_turn_inputs(saved: dict, expected: dict, *, completed: bool) -> bo
 
 class PlatformTurns:
     def __init__(self, client: PlatformClient, scope: dict, directory: Path, *,
-                 wait_seconds: float, registry: Path, poll_seconds: float = 3):
+                 wait_seconds: float, registry: Path, poll_seconds: float = 3, capacity=None):
         self.client = client
         self.scope = scope
         self.directory = directory
         self.wait_seconds = wait_seconds
         self.registry = registry
+        self.capacity = capacity
         self.poll_seconds = poll_seconds
         self.report = ToolReport(directory / "tool-report.json")
 
@@ -369,22 +374,44 @@ class PlatformTurns:
 
         heavy = role == "compute"
         history_path = self.directory / f"{name}.history.json"
-        if "result" in state:
+
+        async def release(*, completed=False, error=None):
             if heavy:
                 compute_slot(self.registry, self.scope, state["marker"], release=True)
+            if self.capacity is None:
+                return
+            limit = (isinstance(error, PlatformHTTPError) and error.status == 429
+                     and error.service_code == "vm_limit_exceeded" and not state.get("capacity_retried"))
+            if limit:
+                state["capacity_retried"] = True
+                save_json(path, state)
+            if await self.capacity.release(state["marker"], state.get("session"), completed=completed, limit=limit):
+                raise ProjectDraining("Hosted chat limit reached. Waiting for project reset.") from error
+
+        if "result" in state:
+            await release(completed=True)
             records = json.loads(history_path.read_text(encoding="utf-8")) if history_path.exists() else []
             return {**state["result"], **self.report.platform_turn(name, state, records, complete=True)}
 
         if heavy:
             compute_slot(self.registry, self.scope, state["marker"])
         role_path = self.directory / f"chat-{role}.json"
+        if self.capacity is not None:
+            try:
+                session = state.get("session")
+                if not session and role_path.exists():
+                    session = json.loads(role_path.read_text(encoding="utf-8"))["session"]
+                await self.capacity.admit(state["marker"], path, session, submitted="submitted_at" in state)
+            except BaseException:
+                if heavy and "submitted_at" not in state:
+                    compute_slot(self.registry, self.scope, state["marker"], release=True)
+                raise
         if "submitted_at" not in state:
             try:
                 await self._prepare_submission(name, state, role_path, policy)
-            except BaseException:
+            except BaseException as error:
                 # Only chat_say can start compute. A lost acknowledgement must retain its slot.
-                if heavy:
-                    compute_slot(self.registry, self.scope, state["marker"], release=True)
+                await release(error=error)
                 raise
             try:
                 ack = await self.client.call(
@@ -396,8 +423,7 @@ class PlatformTurns:
                 if error.status in {400, 401, 403, 404, 422, 429}:
                     state.pop("submitted_at")
                     save_json(path, state)
-                    if heavy:
-                        compute_slot(self.registry, self.scope, state["marker"], release=True)
+                    await release(error=error)
                     raise
             except PlatformError:
                 pass  # The request may already have reached the platform. Reconcile from history.
@@ -430,8 +456,7 @@ class PlatformTurns:
                     state["result"] = result
                     save_json(path, state)
                     save_json(role_path, {"session": session, "after": turn_records[-1]["seq"]})
-                    if heavy:
-                        compute_slot(self.registry, self.scope, state["marker"], release=True)
+                    await release(completed=True)
                     return {**result, **self.report.platform_turn(name, state, turn_records, complete=True)}
                 if result is not None:
                     self.report.platform_turn(name, state, result["records"], complete=False)

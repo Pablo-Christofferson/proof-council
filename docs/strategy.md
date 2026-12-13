@@ -28,7 +28,8 @@ so the tree does not consume a hosted chat per worker. With only a Platform
 key, try `strategy=@{"mode":"paper","candidates":2,"widths":[1],"hosted_workers":true}`
 for six strategy chats. This switch runs **all** Kimi turns as separate chats.
 Keep hosted runs small and allow room for the rest of the workflow. After
-every 32 worker chats, [reset the worker project manually](../README.md#open-math-os).
+every 32 hosted chats, reset the project manually or enable
+[automatic reset](../README.md#automatic-project-reset) for dedicated projects.
 
 ## How the two modes work
 

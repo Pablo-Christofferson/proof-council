@@ -18,7 +18,7 @@ from mcp.server.fastmcp import FastMCP
 import uvicorn
 
 from proofstack.openmathos import (
-    PlatformError, PlatformHTTPError, PlatformPending, PlatformTurns, ToolReport, save_json,
+    PlatformError, PlatformHTTPError, PlatformPending, PlatformTurns, ProjectDraining, ToolReport, save_json,
 )
 
 
@@ -143,6 +143,7 @@ class DelegationQueue:
         with self._connect() as db:
             db.execute(
                 "UPDATE delegation_jobs SET state = 'running', worker_directory = ?, next_retry_at = NULL, "
+                "error = CASE WHEN error = 'project_draining' THEN NULL ELSE error END, "
                 "updated_at = ? WHERE job_id = ? AND state IN ('accepted', 'running')",
                 (str(worker_directory), time.time(), job_id),
             )
@@ -157,6 +158,11 @@ class DelegationQueue:
                     "UPDATE delegation_jobs SET worker_sessions = ?, updated_at = ? WHERE job_id = ?",
                     (json.dumps(sessions), time.time(), job_id),
                 )
+
+    def wait_for_reset(self, job_id: str) -> None:
+        with self._connect() as db:
+            db.execute("UPDATE delegation_jobs SET error = 'project_draining', updated_at = ? WHERE job_id = ?",
+                       (time.time(), job_id))
 
     def complete(self, job_id: str, result: str, artifact_paths: list[str], worker_usage: list[dict]) -> None:
         with self._connect() as db:
@@ -307,7 +313,7 @@ class DelegationDispatcher:
 
     def __init__(self, client, scope: dict, run_root: Path, queue: DelegationQueue,
                  registry: Path, report: ToolReport, models: dict[str, tuple[str, str]],
-                 *, poll_seconds: float = 0):
+                 *, poll_seconds: float = 0, capacity=None):
         self.client = client
         self.scope = scope
         self.run_root = run_root
@@ -316,6 +322,7 @@ class DelegationDispatcher:
         self.report = report
         self.models = models
         self.poll_seconds = poll_seconds
+        self.capacity = capacity
         self._poll_lock = asyncio.Lock()
 
     def _worker_directory(self, job_id: str) -> Path:
@@ -339,6 +346,8 @@ class DelegationDispatcher:
         async with self._poll_lock:
             await self._dispatch_pending()
             await self.archive_completed_workers()
+            if self.capacity:
+                await self.capacity.maintain()
 
     async def _dispatch_pending(self) -> None:
         for job in self.queue.pending():
@@ -377,10 +386,13 @@ class DelegationDispatcher:
                 )
             turns = PlatformTurns(
                 self.client, self.scope, worker_directory, wait_seconds=0,
-                registry=self.registry, poll_seconds=self.poll_seconds,
+                registry=self.registry, poll_seconds=self.poll_seconds, capacity=self.capacity,
             )
             try:
                 result = await turns.turn("worker", role, prompt, model, effort, policy=policy)
+            except ProjectDraining:
+                self._record_session(self.queue.get(job_id))
+                self.queue.wait_for_reset(job_id)
             except PlatformPending:
                 self._record_session(self.queue.get(job_id))
             except PlatformHTTPError as error:
